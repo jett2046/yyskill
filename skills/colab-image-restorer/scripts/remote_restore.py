@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -29,8 +30,17 @@ import torch
 from PIL import Image
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
-WEIGHTS_DIR = Path("/content/weights")
-WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_work_dir(custom_dir: str | None = None) -> Path:
+    if custom_dir:
+        base = Path(custom_dir).expanduser().resolve()
+    elif Path("/content").exists() and os.access("/content", os.W_OK):
+        base = Path("/content")
+    else:
+        base = Path.home() / ".cache" / "colab-image-restorer"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
 
 MODEL_URLS = {
     "RealESRGAN_x4plus.pth": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
@@ -49,8 +59,9 @@ MODEL_ALIASES = {
 }
 
 
-def download_weight(name: str) -> Path:
-    dest = WEIGHTS_DIR / name
+def download_weight(name: str, weights_dir: Path) -> Path:
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    dest = weights_dir / name
     if dest.exists() and dest.stat().st_size > 1_000_000:
         return dest
     url = MODEL_URLS[name]
@@ -70,12 +81,12 @@ def tensor_to_img(t: torch.Tensor) -> np.ndarray:
     return np.round(arr * 255.0).astype(np.uint8)
 
 
-def load_spandrel(weight_name: str, device: torch.device):
+def load_spandrel(weight_name: str, device: torch.device, weights_dir: Path):
     import spandrel
     import spandrel_extra_arches
 
     spandrel_extra_arches.install(ignore_duplicates=True)
-    desc = spandrel.ModelLoader(device=device).load_from_file(str(download_weight(weight_name)))
+    desc = spandrel.ModelLoader(device=device).load_from_file(str(download_weight(weight_name, weights_dir)))
     desc.model.eval().to(device)
     return desc
 
@@ -158,15 +169,15 @@ def restore_faces(
     return pasted_rgb, num_faces
 
 
-def run_ddcolor_dir(in_dir: Path, out_dir: Path) -> float:
-    dd_dir = Path("/content/DDColor")
+def run_ddcolor_dir(in_dir: Path, out_dir: Path, work_dir: Path) -> float:
+    dd_dir = work_dir / "DDColor"
     if not dd_dir.exists():
         subprocess.run(["git", "clone", "--depth", "1", "https://github.com/piddnad/DDColor.git", str(dd_dir)], check=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     res = subprocess.run(
         [
-            "python3",
+            sys.executable,
             str(dd_dir / "scripts" / "infer.py"),
             "--model_name",
             "ddcolor_modelscope",
@@ -185,8 +196,8 @@ def run_ddcolor_dir(in_dir: Path, out_dir: Path) -> float:
     return round(time.perf_counter() - t0, 2)
 
 
-def ensure_seedvr2_repo() -> Path:
-    repo = Path("/content/SeedVR2_CLI")
+def ensure_seedvr2_repo(work_dir: Path) -> Path:
+    repo = work_dir / "SeedVR2_CLI"
     if not repo.exists():
         subprocess.run(
             ["git", "clone", "--depth", "1", "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git", str(repo)],
@@ -200,7 +211,7 @@ def ensure_seedvr2_repo() -> Path:
             if l.strip() and not l.strip().startswith("#") and not l.strip().lower().startswith(("torch", "xformers"))
         ]
         if pkgs:
-            subprocess.run(["pip", "install", "-q", *pkgs], check=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=True)
     return repo
 
 
@@ -209,7 +220,7 @@ def run_seedvr2_one(repo: Path, in_path: Path, out_path: Path, target_short_edge
     t0 = time.perf_counter()
     res = subprocess.run(
         [
-            "python3",
+            sys.executable,
             str(repo / "inference_cli.py"),
             str(in_path),
             "--dit_model",
@@ -244,12 +255,16 @@ def main():
     parser.add_argument("--colorize", action="store_true")
     parser.add_argument("--seedvr2-model", default="seedvr2_ema_3b_fp8_e4m3fn.safetensors")
     parser.add_argument("--seedvr2-short-edge", type=int, default=1024)
+    parser.add_argument("--work-dir", default="", help="Cache dir for model weights/repos (defaults to /content on Colab or ~/.cache/colab-image-restorer locally)")
     parser.add_argument("--smoke", action="store_true", help="Process only the first image")
     args = parser.parse_args()
 
+    work_dir = resolve_work_dir(args.work_dir or None)
+    weights_dir = work_dir / "weights"
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-    print(f"[env] Python={sys.version.split()[0]} Torch={torch.__version__} GPU={gpu_name}", flush=True)
+    print(f"[env] Python={sys.version.split()[0]} Torch={torch.__version__} GPU={gpu_name} WorkDir={work_dir}", flush=True)
 
     in_root = Path(args.inputs)
     out_root = Path(args.outputs)
@@ -273,7 +288,7 @@ def main():
     t_total0 = time.perf_counter()
 
     if args.engine == "seedvr2":
-        repo = ensure_seedvr2_repo()
+        repo = ensure_seedvr2_repo(work_dir)
         for f in files:
             rel = f.relative_to(in_root)
             dst = (restored_root / rel).with_suffix(".png")
@@ -292,12 +307,12 @@ def main():
             })
             print(f"[done] {rel.as_posix()} -> {out_im.size} in {elapsed}s", flush=True)
     else:
-        sr_desc = load_spandrel(sr_weight, device)
+        sr_desc = load_spandrel(sr_weight, device, weights_dir)
         face_desc = None
         if face_type == "codeformer":
-            face_desc = load_spandrel("codeformer.pth", device)
+            face_desc = load_spandrel("codeformer.pth", device, weights_dir)
         elif face_type == "gfpgan":
-            face_desc = load_spandrel("GFPGANv1.4.pth", device)
+            face_desc = load_spandrel("GFPGANv1.4.pth", device, weights_dir)
 
         for f in files:
             rel = f.relative_to(in_root)
@@ -338,8 +353,8 @@ def main():
     colorize_sec = 0.0
     if args.colorize:
         # Flatten into temp dir for DDColor, then copy back preserving relative layout
-        dd_in = Path("/content/tmp_dd_in")
-        dd_out = Path("/content/tmp_dd_out")
+        dd_in = work_dir / "tmp_dd_in"
+        dd_out = work_dir / "tmp_dd_out"
         shutil.rmtree(dd_in, ignore_errors=True)
         shutil.rmtree(dd_out, ignore_errors=True)
         dd_in.mkdir(parents=True, exist_ok=True)
@@ -349,7 +364,7 @@ def main():
             flat_name = f"item_{idx:04d}.png"
             shutil.copy2(src_png, dd_in / flat_name)
             mapping[flat_name] = src_png
-        colorize_sec = run_ddcolor_dir(dd_in, dd_out)
+        colorize_sec = run_ddcolor_dir(dd_in, dd_out, work_dir)
         for flat_name, dst_png in mapping.items():
             cand = dd_out / flat_name
             if not cand.exists():
